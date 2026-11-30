@@ -46,14 +46,17 @@
     const db = getFirestore(app);
     const provider = new GoogleAuthProvider();
 
+    const GEMINI_STORAGE_KEY = "nexora_gemini_api_key";
+    let geminiApiKey = localStorage.getItem(GEMINI_STORAGE_KEY) || "";
+
     const modules = [
       { id: "personal", name: "Personal Space", desc: "Your dashboard, daily priorities, and workspace overview." },
       { id: "ai", name: "Smart AI", desc: "Research, answers, and problem solving (Phase 2)." },
-      { id: "arena", name: "Skill Arena", desc: "Core hero feature: take challenges and showcase skills." },
+      { id: "arena", name: "Skill Arena", desc: "Core hero feature: take challenges, get solutions, and showcase skills." },
       { id: "ideas", name: "Idea Lab", desc: "Share ideas and collaborate with others." },
       { id: "creator", name: "Creator Space", desc: "Space for writers, musicians, and creators." },
       { id: "knowledge", name: "Knowledge Hub", desc: "Learn concepts and test your understanding." },
-      { id: "settings", name: "Settings", desc: "Manage profile preferences and account options." }
+      { id: "settings", name: "Settings", desc: "Manage profile preferences, Gemini API key, and account options." }
     ];
 
     let currentUser = null;
@@ -62,6 +65,7 @@
     let challenges = [];
     let activeCategory = "All";
     let unsubscribeChallenges = null;
+    let loadingSolutionId = null;
 
     function startChallengesListener() {
       if (unsubscribeChallenges) return;
@@ -88,6 +92,113 @@
         .replaceAll('"', "&quot;");
     }
 
+    function buildInstantSolution(challenge) {
+      const title = (challenge.title || "Challenge").trim();
+      const brief = (challenge.brief || "").trim();
+      const category = challenge.category || "General";
+
+      const templates = {
+        Coding: [
+          `1. Define input, expected output, and edge cases for "${title}".`,
+          `2. Break the problem into small functions or modules before writing full code.`,
+          `3. Build a working MVP first, then test edge cases and clean up logic.`
+        ],
+        Design: [
+          `1. Clarify the user goal and main action for "${title}".`,
+          `2. Sketch layout hierarchy, spacing, and visual contrast first.`,
+          `3. Refine typography, states (hover/active/empty), and mobile responsiveness.`
+        ],
+        Writing: [
+          `1. Pick the target reader and core takeaway for "${title}".`,
+          `2. Outline hook, main points, and closing call-to-action in bullets.`,
+          `3. Write a rough draft fast, then trim filler and tighten clarity.`
+        ],
+        Logic: [
+          `1. Restate "${title}" in plain words and list known constraints.`,
+          `2. Test small examples or work backward from the target outcome.`,
+          `3. Verify your answer against every rule in the prompt.`
+        ]
+      };
+
+      const steps = templates[category] || [
+        `1. Clarify the exact goal and constraints of "${title}".`,
+        `2. Split the work into a small first step you can finish quickly.`,
+        `3. Review results and iterate to improve quality.`
+      ];
+
+      return [
+        `[Instant Mode — ${category}]`,
+        `Goal: ${title}${brief ? ` — ${brief}` : ""}`,
+        ``,
+        `Recommended Approach:`,
+        ...steps
+      ].join("\n");
+    }
+
+    async function generateGeminiSolution(challenge) {
+      const prompt = [
+        `You are a practical mentor inside Nexora Skill Arena.`,
+        `Provide a clear, structured, actionable solution guide for this challenge.`,
+        `Category: ${challenge.category || "General"}`,
+        `Title: ${challenge.title || ""}`,
+        `Details: ${challenge.brief || ""}`,
+        `Include: 1) Core Approach, 2) Step-by-Step Execution, 3) Quick Pro Tip.`
+      ].join("\n");
+
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${encodeURIComponent(geminiApiKey)}`;
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }]
+        })
+      });
+
+      if (!res.ok) {
+        throw new Error(`Gemini API HTTP ${res.status}`);
+      }
+
+      const data = await res.json();
+      const text = data?.candidates?.[0]?.content?.parts
+        ?.map((p) => p.text || "")
+        .join("")
+        .trim();
+
+      if (!text) {
+        throw new Error("Empty Gemini response");
+      }
+
+      return `[Gemini AI]\n\n${text}`;
+    }
+
+    async function handleGetSolution(challenge) {
+      loadingSolutionId = challenge.id;
+      render();
+
+      let finalSolution = "";
+      if (geminiApiKey.trim()) {
+        try {
+          finalSolution = await generateGeminiSolution(challenge);
+        } catch (err) {
+          console.warn("Gemini fallback to instant:", err);
+          finalSolution = `${buildInstantSolution(challenge)}\n\n(Note: Gemini API unavailable right now — showed instant solution.)`;
+        }
+      } else {
+        finalSolution = buildInstantSolution(challenge);
+      }
+
+      try {
+        await updateDoc(doc(db, "skill_arena_challenges", challenge.id), {
+          solutionGuide: finalSolution
+        });
+      } catch (err) {
+        console.error("Failed to save solution:", err);
+      } finally {
+        loadingSolutionId = null;
+        render();
+      }
+    }
+
     function renderArenaView() {
       const categories = ["All", "Coding", "Design", "Writing", "Logic"];
       const filtered = activeCategory === "All"
@@ -96,6 +207,18 @@
 
       return `
         <div class="space-y-6">
+          <div class="bg-slate-900 border border-slate-800 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <p class="text-xs font-semibold uppercase tracking-wider text-indigo-400">Solution Engine</p>
+              <p class="text-sm text-slate-300 mt-0.5">
+                Mode: <strong class="text-white">${geminiApiKey.trim() ? "Gemini AI + Instant Fallback" : "Instant Engine (Add Gemini key in Settings for AI)"}</strong>
+              </p>
+            </div>
+            <button type="button" id="goSettingsBtn" class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-medium cursor-pointer self-start sm:self-auto">
+              ${geminiApiKey.trim() ? "Update Gemini Key" : "Add Gemini Key"}
+            </button>
+          </div>
+
           <form id="createChallengeForm" class="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
             <div class="flex items-center justify-between">
               <h2 class="text-base font-semibold">Post a New Challenge</h2>
@@ -114,7 +237,11 @@
             </div>
             <textarea id="challengeBrief" rows="2" required placeholder="Describe the task, rules, or goal..."
               class="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-sm focus:outline-none focus:border-indigo-500"></textarea>
-            <div class="flex justify-end">
+            <div class="flex items-center justify-between gap-3">
+              <label class="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                <input id="autoSolutionCheck" type="checkbox" checked class="rounded accent-indigo-600" />
+                Auto-generate solution right after publishing
+              </label>
               <button type="submit" class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-sm font-medium transition cursor-pointer">
                 Publish Challenge
               </button>
@@ -139,6 +266,8 @@
             ` : filtered.map((ch) => {
               const submissions = Array.isArray(ch.submissions) ? ch.submissions : [];
               const isOwner = currentUser && ch.authorUid === currentUser.uid;
+              const isLoadingSol = loadingSolutionId === ch.id;
+
               return `
                 <div class="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
                   <div class="flex items-start justify-between gap-3">
@@ -149,14 +278,27 @@
                       <h3 class="text-lg font-semibold mt-1.5">${escapeHtml(ch.title)}</h3>
                       <p class="text-xs text-slate-400 mt-0.5">By ${escapeHtml(ch.authorName || "Nexora Member")}</p>
                     </div>
-                    ${isOwner ? `
-                      <button type="button" data-delete="${ch.id}" class="delete-ch-btn text-xs px-2.5 py-1 rounded-lg bg-rose-950/60 hover:bg-rose-900/70 text-rose-300 border border-rose-800/60 cursor-pointer">
-                        Delete
+                    <div class="flex items-center gap-2">
+                      <button type="button" data-sol-id="${ch.id}" ${isLoadingSol ? "disabled" : ""}
+                        class="get-sol-btn text-xs px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white font-medium cursor-pointer">
+                        ${isLoadingSol ? "Generating..." : ch.solutionGuide ? "Regenerate Solution" : "Get Solution"}
                       </button>
-                    ` : ""}
+                      ${isOwner ? `
+                        <button type="button" data-delete="${ch.id}" class="delete-ch-btn text-xs px-2.5 py-1.5 rounded-lg bg-rose-950/60 hover:bg-rose-900/70 text-rose-300 border border-rose-800/60 cursor-pointer">
+                          Delete
+                        </button>
+                      ` : ""}
+                    </div>
                   </div>
 
                   <p class="text-sm text-slate-300 whitespace-pre-line">${escapeHtml(ch.brief)}</p>
+
+                  ${ch.solutionGuide ? `
+                    <div class="bg-emerald-950/25 border border-emerald-800/50 rounded-xl p-4 space-y-1.5">
+                      <p class="text-xs font-semibold uppercase tracking-wider text-emerald-400">Solution Guide</p>
+                      <pre class="text-xs sm:text-sm text-slate-200 whitespace-pre-wrap font-sans leading-relaxed">${escapeHtml(ch.solutionGuide)}</pre>
+                    </div>
+                  ` : ""}
 
                   <div class="pt-3 border-t border-slate-800 space-y-3">
                     <p class="text-xs font-medium text-slate-400">Submissions (${submissions.length})</p>
@@ -183,6 +325,30 @@
               `;
             }).join("")}
           </div>
+        </div>
+      `;
+    }
+
+    function renderSettingsView() {
+      return `
+        <div class="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
+          <div>
+            <h2 class="text-base font-semibold">Gemini AI API Key (Optional)</h2>
+            <p class="text-xs text-slate-400 mt-1">
+              Agar blank chhodoge toh Instant Solution Engine chalega. Gemini API key daalne par live AI solutions generate honge.
+            </p>
+          </div>
+          <div class="flex flex-col sm:flex-row gap-2">
+            <input id="geminiKeyInput" type="password" value="${escapeHtml(geminiApiKey)}" placeholder="Paste Gemini API key (AIza...)"
+              class="flex-1 bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-sm focus:outline-none focus:border-indigo-500" />
+            <button type="button" id="saveGeminiKeyBtn" class="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-sm font-medium cursor-pointer">
+              Save Key
+            </button>
+            <button type="button" id="clearGeminiKeyBtn" class="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-sm font-medium cursor-pointer">
+              Clear
+            </button>
+          </div>
+          <p id="keySavedMsg" class="text-xs text-emerald-400"></p>
         </div>
       `;
     }
@@ -258,111 +424,4 @@
                 <p class="text-xs text-slate-400">Active Phase</p>
                 <p class="text-lg font-semibold mt-1">Phase 2: Skill Arena</p>
               </div>
-              <div class="bg-slate-900 border border-slate-800 rounded-2xl p-4">
-                <p class="text-xs text-slate-400">Live Challenges</p>
-                <p class="text-lg font-semibold mt-1">${challenges.length}</p>
-              </div>
-              <div class="bg-slate-900 border border-slate-800 rounded-2xl p-4">
-                <p class="text-xs text-slate-400">Database</p>
-                <p class="text-lg font-semibold mt-1 text-emerald-400">Firestore Live</p>
-              </div>
-            </div>
-
-            ${activeTab === "arena" ? renderArenaView() : `
-              <div class="bg-slate-900 border border-slate-800 rounded-2xl p-5">
-                <h2 class="text-base font-semibold">${currentModule.name} Workspace</h2>
-                <p class="text-sm text-slate-400 mt-2">
-                  Switch to <strong>Skill Arena</strong> in the menu to post challenges and submit entries powered by Firestore.
-                </p>
-              </div>
-            `}
-          </main>
-        </div>
-      `;
-
-      document.querySelectorAll(".nav-btn").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          activeTab = btn.getAttribute("data-tab");
-          render();
-        });
-      });
-
-      document.getElementById("logoutBtn").addEventListener("click", async () => {
-        await signOut(auth);
-      });
-
-      const createForm = document.getElementById("createChallengeForm");
-      if (createForm) {
-        createForm.addEventListener("submit", async (e) => {
-          e.preventDefault();
-          const titleEl = document.getElementById("challengeTitle");
-          const catEl = document.getElementById("challengeCategory");
-          const briefEl = document.getElementById("challengeBrief");
-
-          await addDoc(collection(db, "skill_arena_challenges"), {
-            title: titleEl.value.trim(),
-            category: catEl.value,
-            brief: briefEl.value.trim(),
-            authorUid: currentUser.uid,
-            authorName: currentUser.displayName || currentUser.email || "Nexora User",
-            submissions: [],
-            createdAt: serverTimestamp()
-          });
-
-          titleEl.value = "";
-          briefEl.value = "";
-        });
-      }
-
-      document.querySelectorAll(".cat-btn").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          activeCategory = btn.getAttribute("data-cat");
-          render();
-        });
-      });
-
-      document.querySelectorAll(".delete-ch-btn").forEach((btn) => {
-        btn.addEventListener("click", async () => {
-          const id = btn.getAttribute("data-delete");
-          await deleteDoc(doc(db, "skill_arena_challenges", id));
-        });
-      });
-
-      document.querySelectorAll(".sub-form").forEach((form) => {
-        form.addEventListener("submit", async (e) => {
-          e.preventDefault();
-          const chId = form.getAttribute("data-sub-form");
-          const input = form.querySelector("input");
-          const note = input.value.trim();
-          if (!note) return;
-
-          const target = challenges.find((c) => c.id === chId);
-          const existing = Array.isArray(target?.submissions) ? target.submissions : [];
-          const updated = [
-            ...existing,
-            {
-              userName: currentUser.displayName || currentUser.email || "Nexora User",
-              note
-            }
-          ];
-
-          await updateDoc(doc(db, "skill_arena_challenges", chId), {
-            submissions: updated
-          });
-          input.value = "";
-        });
-      });
-    }
-
-    onAuthStateChanged(auth, (user) => {
-      currentUser = user;
-      if (user) {
-        startChallengesListener();
-      }
-      render();
-    });
-
-    render();
-  </script>
-</body>
-</html>
+              <div class="bg-slate-900 
